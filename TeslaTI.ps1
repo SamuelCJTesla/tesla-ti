@@ -10,7 +10,7 @@
 #  de administrador sozinho só na hora de instalar programas.
 # =====================================================================
 
-$AppVersao = '2.0.2'   # AUMENTE este número a cada atualização publicada
+$AppVersao = '2.0.3'   # AUMENTE este número a cada atualização publicada
 $UrlAtualizacao = 'https://raw.githubusercontent.com/SamuelCJTesla/tesla-ti/main/TeslaTI.ps1'
 
 # ===================== CONFIGURAÇÃO (edite aqui) =====================
@@ -30,6 +30,10 @@ $Config = @{
     ModeloAssinatura      = '\\192.168.0.2\dados tesla\PRODUCAO\10_Identidade Visual\Assinaturas de email\modelo_base.png'
     PastaAssinaturas      = '\\192.168.0.2\dados tesla\PRODUCAO\10_Identidade Visual\Assinaturas de email\Assinaturas Atuais'
     SiteEmpresa           = 'www.teslaeletricidade.com.br'
+
+    # --- Preparar Windows: atalho da pasta do servidor ---
+    PastaServidor         = '\\192.168.0.2\dados tesla'
+    NomeAtalhoServidor    = 'Dados Tesla'
     Endereco              = 'Rua Daniela Bahia Lanza, 227 | Bairro Dante Lanza | CEP 35701-483 | Sete Lagoas - MG | 31 3773-0130'
     TextoAntes            = 'Atenciosamente;'
     LarguraNoEmail        = 500         # largura (px) que a imagem aparece no e-mail
@@ -340,8 +344,9 @@ $ItensPreparo = [ordered]@{
     VPN       = 'OpenVPN Connect (notebooks)'
     Project   = 'Microsoft Project (64 bits, pt-BR)'
     Wallpaper = 'Wallpaper da Tesla'
+    Servidor  = 'Atalho Dados Tesla (servidor)'
 }
-$ItensMarcados = @('Chrome', 'WinRAR', 'Reader', 'Office', 'Wallpaper')
+$ItensMarcados = @('Chrome', 'WinRAR', 'Reader', 'Office', 'Wallpaper', 'Servidor')
 
 function Get-WingetExe {
     $cmd = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -545,6 +550,44 @@ public static class TeslaWallpaper
         throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
     }
     return ('Aplicado para ' + [Security.Principal.WindowsIdentity]::GetCurrent().Name)
+}
+
+function Set-AtalhoServidor {
+    # Roda no usuário logado (não precisa de administrador)
+    $caminho = $Config.PastaServidor
+    $nome    = $Config.NomeAtalhoServidor
+
+    # 1) Atalho na área de trabalho (funciona mesmo se o servidor estiver fora agora)
+    $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "$nome.lnk"
+    $wsh = New-Object -ComObject WScript.Shell
+    $atalho = $wsh.CreateShortcut($lnk)
+    $atalho.TargetPath = $caminho
+    $atalho.IconLocation = "$env:SystemRoot\System32\shell32.dll,3"   # ícone de pasta
+    $atalho.Description = "Pasta $nome no servidor (precisa estar na rede da empresa ou na VPN)"
+    $atalho.Save()
+
+    # 2) Fixar no Acesso rápido do Explorador de Arquivos.
+    #    Só dá para fixar com o servidor acessível. Se não estiver agora, o Windows tenta
+    #    sozinho a cada login até conseguir (e depois apaga essa tarefa).
+    $fixar = @"
+`$p = '$($caminho -replace "'", "''")'
+`$qa = 'shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}'
+if (Test-Path -LiteralPath `$p) {
+    `$sh = New-Object -ComObject Shell.Application
+    `$ja = @(`$sh.Namespace(`$qa).Items() | Where-Object { `$_.Path -eq `$p })
+    if (-not `$ja) { `$sh.Namespace(`$p).Self.InvokeVerb('pintohome') }
+    Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'TeslaFixarServidor' -ErrorAction SilentlyContinue
+    'ok'
+}
+"@
+    $online = Test-Path -LiteralPath $caminho
+    if ($online) {
+        $r = powershell.exe -NoProfile -STA -Command $fixar
+        if ($r -match 'ok') { return "Atalho na área de trabalho e fixado no Acesso rápido" }
+    }
+    $cmd = 'powershell.exe -NoProfile -WindowStyle Hidden -STA -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fixar))
+    Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'TeslaFixarServidor' -Value $cmd
+    return "Atalho na área de trabalho criado. Servidor fora do ar agora: será fixado no Acesso rápido no próximo login com rede/VPN"
 }
 
 function Invoke-InstalacaoAdmin([string[]]$itens, [string]$arquivoLog) {
@@ -860,7 +903,14 @@ $btnPrep.Add_Click({
             LogP $resultados[$resultados.Count - 1]
         }
 
-        $instalar = @($sel | Where-Object { $_ -ne 'Wallpaper' })
+        if ($sel -contains 'Servidor') {
+            LogP 'Criando atalho Dados Tesla...'
+            try { $resultados.Add('Atalho Dados Tesla - ' + (Set-AtalhoServidor)) }
+            catch { $resultados.Add('Atalho Dados Tesla - Falha: ' + $_.Exception.Message) }
+            LogP $resultados[$resultados.Count - 1]
+        }
+
+        $instalar = @($sel | Where-Object { $_ -notin @('Wallpaper', 'Servidor') })
         if ($instalar) {
             $arqLog = Join-Path $env:TEMP ('TeslaTI-instalacao-' + [guid]::NewGuid().ToString('N') + '.log')
             $script = if ($PSCommandPath) { $PSCommandPath } else { $env:TESLATI_CACHE }
