@@ -10,7 +10,7 @@
 #  de administrador sozinho só na hora de instalar programas.
 # =====================================================================
 
-$AppVersao = '2.0.1'   # AUMENTE este número a cada atualização publicada
+$AppVersao = '2.0.2'   # AUMENTE este número a cada atualização publicada
 $UrlAtualizacao = 'https://raw.githubusercontent.com/SamuelCJTesla/tesla-ti/main/TeslaTI.ps1'
 
 # ===================== CONFIGURAÇÃO (edite aqui) =====================
@@ -343,21 +343,106 @@ $ItensPreparo = [ordered]@{
 }
 $ItensMarcados = @('Chrome', 'WinRAR', 'Reader', 'Office', 'Wallpaper')
 
+function Get-WingetExe {
+    $cmd = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    # Na janela de administrador o atalho do WinGet às vezes não aparece: procura o executável direto
+    $pastas = Get-ChildItem -Path (Join-Path $env:ProgramFiles 'WindowsApps') -Directory -Filter 'Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe' -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'winget.exe') } |
+        Sort-Object { try { [version](($_.Name -split '_')[1]) } catch { [version]'0.0' } } -Descending
+    if ($pastas) { return (Join-Path $pastas[0].FullName 'winget.exe') }
+    return $null
+}
+
+function Get-WingetVersao([string]$exe) {
+    try {
+        $saida = (& $exe --version 2>$null) -join ' '
+        if ($saida -match '(\d+\.\d+(\.\d+)?)') { return [version]$Matches[1] }
+    } catch { }
+    return $null
+}
+
+function Initialize-Winget {
+    # Garante um WinGet funcionando (instala ou atualiza com as dependências se precisar)
+    if ($script:WingetExe) { return $script:WingetExe }
+    $minima = [version]'1.6'
+
+    $exe = Get-WingetExe
+    if ($exe -and (Get-WingetVersao $exe) -ge $minima) { $script:WingetExe = $exe; return $exe }
+
+    if (-not $exe) {
+        # 1) O Windows costuma já ter o App Installer, só não registrado para o usuário
+        Write-Host 'WinGet não encontrado. Tentando ativar o App Installer do Windows...'
+        try { Add-AppxPackage -RegisterByFamilyName -MainPackage 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe' -ErrorAction Stop; Start-Sleep -Seconds 3 } catch { }
+        $exe = Get-WingetExe
+        if ($exe -and (Get-WingetVersao $exe) -ge $minima) { $script:WingetExe = $exe; return $exe }
+    }
+
+    # 2) Baixa a versão oficial da Microsoft (GitHub microsoft/winget-cli) com as dependências
+    Write-Host 'Instalando/atualizando o WinGet e as dependências (VCLibs, UI.Xaml)...' -ForegroundColor Yellow
+    $arq = switch ($env:PROCESSOR_ARCHITECTURE) { 'ARM64' { 'arm64' } 'x86' { 'x86' } default { 'x64' } }
+    $work = Join-Path $env:TEMP ('Tesla-WinGet-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $work)
+    try {
+        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'TeslaTI' } -UseBasicParsing
+        function Get-Asset([string]$padrao) {
+            $a = $rel.assets | Where-Object { $_.name -like $padrao } | Select-Object -First 1
+            if (-not $a) { throw "Arquivo '$padrao' não encontrado na versão $($rel.tag_name) do WinGet." }
+            $destino = Join-Path $work $a.name
+            Write-Host "  Baixando $($a.name)..."
+            Invoke-WebRequest -Uri $a.browser_download_url -OutFile $destino -UseBasicParsing
+            return $destino
+        }
+        $bundle  = Get-Asset 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle'
+        $depsZip = Get-Asset 'DesktopAppInstaller_Dependencies.zip'
+        $licenca = Get-Asset '*_License1.xml'
+
+        $pastaDeps = Join-Path $work 'deps'
+        Expand-Archive -LiteralPath $depsZip -DestinationPath $pastaDeps -Force
+        $deps = @(Get-ChildItem -LiteralPath $pastaDeps -Recurse -Include '*.appx', '*.msix' |
+                  Where-Object { $_.FullName -match "\\$arq\\" -or $_.Name -match "_$arq\." })
+
+        foreach ($d in $deps) {
+            Write-Host "  Instalando dependência $($d.Name)..."
+            try { Add-AppxPackage -Path $d.FullName -ErrorAction Stop }
+            catch { Write-Host "    (já existe versão igual ou mais nova - ok)" }
+        }
+
+        Write-Host '  Instalando o App Installer (WinGet)...'
+        try {
+            # Provisiona para todos os usuários do PC (inclusive os que ainda vão logar)
+            Add-AppxProvisionedPackage -Online -PackagePath $bundle -DependencyPackagePath ($deps | ForEach-Object FullName) -LicensePath $licenca -ErrorAction Stop | Out-Null
+        } catch { Write-Host "    Aviso (provisionamento): $($_.Exception.Message)" }
+        try { Add-AppxPackage -Path $bundle -ErrorAction Stop }
+        catch { Write-Host "    Aviso: $($_.Exception.Message)" }
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Start-Sleep -Seconds 3
+    $exe = Get-WingetExe
+    if (-not $exe) { throw 'Não foi possível instalar o WinGet automaticamente. Verifique a internet e tente de novo.' }
+    $v = Get-WingetVersao $exe
+    Write-Host "WinGet pronto (versão $v)." -ForegroundColor Green
+    try { & $exe source update --disable-interactivity | Out-Host } catch { }
+    $script:WingetExe = $exe
+    return $exe
+}
+
 function Install-WingetPackage {
     param([string]$PackageId)
 
-    $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $winget) { throw 'WinGet indisponivel. Instale ou atualize o App Installer da Microsoft.' }
+    $wingetExe = Initialize-Winget
 
     $common = @('--id', $PackageId, '--exact', '--source', 'winget', '--accept-source-agreements', '--disable-interactivity')
-    & $winget.Source list @common | Out-Host
+    & $wingetExe list @common | Out-Host
     if ($LASTEXITCODE -eq 0) { return 'Ja instalado' }
     # 0x8A150014 = no package found, including no installed match for list.
     if ($LASTEXITCODE -ne -1978335212) {
         throw ('Falha ao consultar o WinGet (0x{0:X8}).' -f $LASTEXITCODE)
     }
 
-    & $winget.Source install @common --silent --no-upgrade --accept-package-agreements | Out-Host
+    & $wingetExe install @common --silent --no-upgrade --accept-package-agreements | Out-Host
     switch ($LASTEXITCODE) {
         0 { return 'Concluido' }
         -1978334967 { return 'Reinicie para concluir' }
@@ -473,6 +558,8 @@ function Invoke-InstalacaoAdmin([string[]]$itens, [string]$arquivoLog) {
         Project = { Install-OfficeProduct -ProductId 'ProjectProRetail' -ProductName 'Microsoft Project' }
     }
     $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'   # deixa os downloads muito mais rápidos no PowerShell 5.1
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $Host.UI.RawUI.WindowTitle = 'TI Tesla - Instalando programas (não feche esta janela)'
     $resultados = foreach ($k in $acoes.Keys) {
         if ($itens -notcontains $k) { continue }
